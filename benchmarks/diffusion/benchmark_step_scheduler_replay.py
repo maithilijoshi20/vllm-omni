@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Replay dense diffusion StepScheduler decisions in Python and Rust.
+"""Capture and benchmark dense diffusion StepScheduler decisions.
 
-Build the Rust example from the workspace, then run from the repository root:
+Run the Python baseline from the repository root:
 
-    cargo build --manifest-path rust/Cargo.toml --locked --release -p rust-omni --example replay_step_scheduler
-    python -m benchmarks.diffusion.benchmark_step_scheduler_replay
+    python -m benchmarks.diffusion.benchmark_step_scheduler_replay --output-dir /tmp/step-scheduler
+
+Each .trace starts with the batch capacity and lists the arrivals, cancellations,
+dispatches and worker updates. Its .expected file records the Python decisions.
+Pass --binary with the path to the Rust replay example to compare both schedulers
+on the same traces.
 
 The benchmark times schedule() only. Request construction, step updates,
 fixture encoding, subprocess startup and model execution are outside the timer.
@@ -167,51 +171,64 @@ def load_trace(depth: int, capacity: int) -> list[str]:
     return events
 
 
-def check_replay(binary: Path, capacity: int, events: list[str], repeats: int) -> tuple[int, float, float]:
-    schedule_count = events.count("schedule")
-    rust = subprocess.run(
+def replay_python(capacity: int, events: list[str], *, report: bool) -> PythonReplay:
+    replay = PythonReplay(capacity, report=report)
+    for event in events:
+        replay.run(event)
+    assert replay.batch is None
+    return replay
+
+
+def compare_rust(binary: Path, fixture: str, expected: list[str], repeats: int) -> list[int]:
+    lines = subprocess.run(
         [str(binary.resolve()), str(repeats)],
-        input="\n".join([str(capacity), *events]) + "\n",
+        input=fixture,
         stdout=subprocess.PIPE,
         text=True,
         check=True,
     ).stdout.splitlines()
-    python = PythonReplay(capacity, report=True)
-    for event in events:
-        python.run(event)
-    observations = rust[: 2 * schedule_count]
-    for index, (expected, actual) in enumerate(zip(python.observations, observations, strict=True)):
-        if expected != actual:
-            raise AssertionError(f"tick {index // 2}: expected {expected}, got {actual}")
+    decisions, timings = lines[: len(expected)], lines[len(expected) :]
+    for index, (python_row, rust_row) in enumerate(zip(expected, decisions, strict=True)):
+        if python_row != rust_row:
+            raise AssertionError(f"tick {index // 2}: expected {python_row}, got {rust_row}")
 
-    rust_samples = [int(line.removeprefix("elapsed ")) for line in rust[2 * schedule_count :]]
-    if len(rust_samples) != repeats:
-        raise AssertionError(f"expected {repeats} Rust timings, got {len(rust_samples)}")
-    python_samples = []
-    for _ in range(repeats):
-        python = PythonReplay(capacity, report=False)
-        for event in events:
-            python.run(event)
-        python_samples.append(python.elapsed_ns)
-
-    return schedule_count, median(python_samples) / schedule_count / 1000, median(rust_samples) / schedule_count / 1000
+    samples = [int(line.removeprefix("elapsed ")) for line in timings]
+    if len(samples) != repeats:
+        raise AssertionError(f"expected {repeats} Rust timings, got {len(samples)}")
+    return samples
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=Path("rust/target/release/examples/replay_step_scheduler"))
+    parser.add_argument("--binary", type=Path, help="also compare against this Rust replay binary")
+    parser.add_argument("--output-dir", type=Path, help="save traces and expected Python decisions here")
     parser.add_argument("--repeats", type=int, default=25)
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    if args.output_dir is not None:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    ticks, _, _ = check_replay(args.binary, 4, edge_case_trace(), args.repeats)
-    print(f"Edge cases: {ticks} ticks matched Python")
-    print("Queue depth | Capacity | Matched ticks | Python us/schedule | Rust us/schedule")
-    for depth in (8, 32, 128, 512):
-        capacity = 8
-        ticks, python_us, rust_us = check_replay(args.binary, capacity, load_trace(depth, capacity), args.repeats)
-        print(f"{depth:11} | {capacity:8} | {ticks:13} | {python_us:18.3f} | {rust_us:16.3f}")
+    datasets = [("edge-cases", 4, edge_case_trace())]
+    datasets.extend((f"queue-{depth}", 8, load_trace(depth, 8)) for depth in (8, 32, 128, 512))
+    print("Fixture | Capacity | Ticks | Python us/schedule | Rust us/schedule")
+    for name, capacity, events in datasets:
+        ticks = events.count("schedule")
+        fixture = "\n".join([str(capacity), *events]) + "\n"
+        expected = replay_python(capacity, events, report=True).observations
+        if args.output_dir is not None:
+            (args.output_dir / f"{name}.trace").write_text(fixture, encoding="utf-8")
+            (args.output_dir / f"{name}.expected").write_text("\n".join(expected) + "\n", encoding="utf-8")
+
+        rust_us = "-"
+        if args.binary is not None:
+            rust_samples = compare_rust(args.binary, fixture, expected, args.repeats)
+            rust_us = f"{median(rust_samples) / ticks / 1000:.3f}"
+        python_samples = [replay_python(capacity, events, report=False).elapsed_ns for _ in range(args.repeats)]
+        python_us = median(python_samples) / ticks / 1000
+        print(f"{name:10} | {capacity:8} | {ticks:5} | {python_us:18.3f} | {rust_us:>16}")
+    if args.binary is not None:
+        print("Ordered batches, cleanup IDs, waiting counts and terminal states matched Python.")
 
 
 if __name__ == "__main__":
