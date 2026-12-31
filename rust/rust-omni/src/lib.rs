@@ -3,6 +3,8 @@
 
 //! Shared library for the vLLM-Omni Rust binaries.
 
+pub mod diffusion;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(feature = "python-hooks")]
